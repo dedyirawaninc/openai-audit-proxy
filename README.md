@@ -1,2 +1,16 @@
 # openai-audit-proxy
-OpenAI Audit Proxy
+
+Implements an OpenAI-compatible proxy server that:
+- Proxies `/proxy/openai/v1/chat/completions` to OpenAI with SSE passthrough.
+- Emits `rem.chunk` per SSE frame + final `rem.manifest`.
+- Logs an append-only **signed JSONL chain** (Ed25519, prev_hash linked).
+- Provides `repro/inference_replay.py` for deterministic replays.
+- Exports `audit_pack.zip` via `/admin/export`.
+
+**How to run**
+
+```bash
+docker-compose up --build
+```
+
+**Example calls**: see `docs/README.md` and `tests/` scripts.
