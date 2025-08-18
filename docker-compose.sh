@@ -11,6 +11,7 @@ OPENAI_API_KEY=${OPENAI_API_KEY//[$'\n\r']/};
 echo [$OPENAI_API_KEY]
 if [ $1 == "down" ]; then
   docker-compose -f $FILE.yml down
+  exit 0
 elif [ $1 == "restart" ]; then
   docker-compose -f $FILE.yml down
   OPENAI_API_KEY="$OPENAI_API_KEY" \
