@@ -6,7 +6,6 @@ FILENAME0=`basename $0`; FILE=$(echo $FILENAME0 | cut -d '.' -f 1)
 echo [$BASEDIR00] [$CURRDIR00] [$FILENAME0] [$FILE]
 echo "......."
 cd $BASEDIR00
-cd $BASEDIR00
 OPENAI_API_KEY=$(< keys/OPENAI_API_KEY.pem); 
 OPENAI_API_KEY=${OPENAI_API_KEY//[$'\n\r']/};
 echo [$OPENAI_API_KEY]
