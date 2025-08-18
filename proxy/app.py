@@ -1,4 +1,4 @@
-import os, json, uuid, datetime, asyncio
+import os, json, uuid, datetime, asyncio, hashlib
 from typing import AsyncIterator, Dict, Any, List
 import httpx
 from fastapi import FastAPI, Request, Response, Header, HTTPException
@@ -41,9 +41,8 @@ async def proxy_chat_completions(
     prev = top_hash()
     ts = now_iso()
 
-    # Strip any local-only fields (none by default), ensure seed/temperature if not provided
+    # Ensure deterministic defaults if not provided
     body.setdefault("temperature", 0)
-    # OpenAI supports seed for determinism (optional); include one if missing
     body.setdefault("seed", 12345)
 
     # Upstream headers
@@ -59,7 +58,11 @@ async def proxy_chat_completions(
             upstream = await client.post(url, headers=fwd_headers, json=body)
             # Bubble errors to client with same status & body
             if upstream.status_code >= 400:
-                return Response(upstream.content, status_code=upstream.status_code, media_type=upstream.headers.get("content-type","application/json"))
+                return Response(
+                    upstream.content,
+                    status_code=upstream.status_code,
+                    media_type=upstream.headers.get("content-type", "application/json"),
+                )
             data = upstream.json()
             # Extract output text deterministically
             outs: List[str] = []
@@ -85,7 +88,7 @@ async def proxy_chat_completions(
             # Streaming: pass through frames, compute per-frame and final hashes, inject rem.* events
             async def event_generator() -> AsyncIterator[bytes]:
                 nonlocal input_hash, request_id, prev, ts
-                output_accum = []
+                output_accum: List[str] = []
                 final_hash = None
                 frame_index = 0
                 async with client.stream("POST", url, headers=fwd_headers, json=body) as r:
@@ -98,7 +101,10 @@ async def proxy_chat_completions(
                     async for line in r.aiter_lines():
                         if line is None:
                             continue
-                        if not line:
+                        # Preserve upstream blank lines (SSE frame boundary)
+                        if line == "":
+                            # forward the blank line
+                            yield b"\n"
                             continue
                         # SSE frames are like "data: {...}" or "data: [DONE]"
                         if line.startswith("data: "):
@@ -113,9 +119,10 @@ async def proxy_chat_completions(
                                     "signer_id": signer_id,
                                     "request_id": request_id,
                                 }
+                                # rem.manifest must itself be a well-formed SSE event (blank line terminated)
                                 yield sse_event("rem.manifest", json.dumps(manifest_obj, separators=(",", ":")))
-                                # Forward original [DONE]
-                                yield (line + "\n").encode("utf-8")
+                                # Forward original [DONE] with a BLANK LINE terminator
+                                yield (line + "\n\n").encode("utf-8")
                                 # Log after stream ends
                                 entry_core = {
                                     "ts": ts,
@@ -132,7 +139,7 @@ async def proxy_chat_completions(
                             # Normal data frame
                             # Hash the JSON payload string (as-is)
                             per_hash = frame_sha256(payload)
-                            # Forward original frame
+                            # Forward original frame with proper blank-line termination
                             yield (line + "\n\n").encode("utf-8")
                             # Emit rem.chunk
                             meta = {"n": frame_index, "sha256": per_hash}
@@ -148,10 +155,19 @@ async def proxy_chat_completions(
                             except Exception:
                                 pass
                         else:
-                            # Forward other lines unchanged
+                            # Forward other lines unchanged; terminate with single newline
                             yield (line + "\n").encode("utf-8")
 
-            return StreamingResponse(event_generator(), media_type="text/event-stream")
+            # Add standard SSE headers to avoid buffering/proxies issues
+            return StreamingResponse(
+                event_generator(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
+            )
 
 @app.get("/admin/export")
 async def export_audit_pack():
@@ -164,31 +180,6 @@ async def export_audit_pack():
             if name.endswith(".jsonl"):
                 files.append(os.path.join(audit_dir, name))
     # Prepare MANIFEST
-    from .audit import canonical_json
     _, signer_id = load_signer()
     man = {
-        "export_ts": datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoformat(),
-        "signer_id": signer_id,
-        "audit_files": sorted(files),
-        "top_hash": top_hash(),
-    }
-    man_json = canonical_json(man).encode("utf-8")
-    # Sign MANIFEST by hashing then signing hash
-    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-    sk, _ = load_signer()
-    h = hashlib.sha256(man_json).hexdigest()
-    sig = sk.sign(bytes.fromhex(h)).hex()
-
-    out_path = "./audit_pack.zip"
-    import zipfile
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as z:
-        z.writestr("MANIFEST.json", man_json)
-        z.writestr("MANIFEST.sig", sig)
-        # Include audit logs
-        for f in files:
-            z.write(f, arcname=f)
-        # Include repro + docs for convenience if present
-        for path in ("./repro/inference_replay.py", "./docs/README.md"):
-            if os.path.exists(path):
-                z.write(path, arcname=path)
-    return FileResponse(out_path, filename="audit_pack.zip", media_type="application/zip")
+        "export_ts": datetime.datetime.utcnow().replace(tzinfo=datetime.timezone.utc).isoform_
