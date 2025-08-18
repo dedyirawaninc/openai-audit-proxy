@@ -9,8 +9,20 @@ Implements an OpenAI-compatible proxy server that:
 
 **How to run**
 
-```bash
-docker-compose up --build
-```
+**Create OpenAI API Key file**
+
+nano keys/OPENAI_API_KEY.pem
+
+**Run the docker compose file**
+
+./docker-compose.sh
+
+**Run and test for non-streaming**
+
+./non-streaming.sh
+
+**Run and test for streaming**
+
+./streaming.sh
 
 **Example calls**: see `docs/README.md` and `tests/` scripts.
