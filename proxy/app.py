@@ -3,9 +3,10 @@ from typing import AsyncIterator, List
 import httpx
 from fastapi import FastAPI, Request, Response, Header, HTTPException
 from fastapi.responses import StreamingResponse, JSONResponse, FileResponse
+
 from .audit import canonical_json, sha256_hex, append_line, top_hash
 from .signer import load_signer
-from .sse import sse_event, frame_sha256
+from .sse import sse_event, frame_sha256  # expects raw joined "data:" payload string
 
 OPENAI_BASE = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
 AUDIT_LOG_PATH = os.getenv("AUDIT_LOG_PATH", "./audit/audit.log.jsonl")
@@ -25,13 +26,14 @@ def extract_bearer(authorization: str | None) -> str:
     """
     if not authorization:
         raise HTTPException(401, "Missing Authorization: Bearer <OPENAI_API_KEY>")
-    parts = authorization.split(None, 1)  # split on whitespace once
+    parts = authorization.split(None, 1)
     if len(parts) != 2 or parts[0].lower() != "bearer":
         raise HTTPException(401, "Authorization must be of form: Bearer <OPENAI_API_KEY>")
     token = parts[1].strip()
     if not token:
         raise HTTPException(401, "Empty Bearer token")
     return token
+
 
 @app.post("/proxy/openai/v1/chat/completions")
 async def proxy_chat_completions(
@@ -78,7 +80,7 @@ async def proxy_chat_completions(
         if upstream.status_code >= 400:
             return JSONResponse(content=data, status_code=upstream.status_code)
 
-        # Compute output hash deterministically
+        # Compute output hash deterministically from concatenated assistant text
         outs: List[str] = []
         for ch in data.get("choices", []):
             if "message" in ch and ch["message"].get("content"):
@@ -101,86 +103,154 @@ async def proxy_chat_completions(
         return JSONResponse(content=data, status_code=200)
 
     # ---------- Streaming ----------
-    # Keep the httpx client alive for the entire stream by creating it inside the generator.
     async def event_generator() -> AsyncIterator[bytes]:
+        """
+        Byte-level SSE passthrough that never breaks frames:
+          - Buffer bytes until '\\n\\n' → one complete SSE event ('frame').
+          - Forward each upstream frame verbatim (exact bytes, including the trailing blank line).
+          - For each non-DONE frame:
+              * compute rem.chunk over the joined 'data:' payload string
+              * emit event: rem.chunk
+              * accumulate assistant delta.content for final hash
+          - On any termination (DONE seen or upstream silent close):
+              * emit event: rem.manifest
+              * emit final 'data: [DONE]'
+              * append audit line
+        """
         output_accum: List[str] = []
         frame_index = 0
+        done_seen = False
+        buf = bytearray()
 
-        async with httpx.AsyncClient(timeout=None) as client:
-            async with client.stream("POST", url, headers=fwd_headers, json=body) as r:
+        # Helper: parse one complete frame from buffer (returns frame bytes or None)
+        def pop_frame() -> bytes | None:
+            nonlocal buf
+            i = buf.find(b"\n\n")
+            if i == -1:
+                return None
+            frame = bytes(buf[: i + 2])
+            del buf[: i + 2]
+            return frame
+
+        # Helper: extract joined 'data:' payload string from a frame
+        def joined_payload_from_frame(frame: bytes) -> str:
+            # Split by single '\n' and gather 'data:' lines; join with '\n'
+            payload_lines: List[str] = []
+            for ln in frame.split(b"\n"):
+                if ln.startswith(b"data:"):
+                    content = ln.split(b":", 1)[1]
+                    if content.startswith(b" "):
+                        content = content[1:]
+                    payload_lines.append(content.decode("utf-8", errors="replace"))
+            return "\n".join(payload_lines)
+
+        client_timeout = httpx.Timeout(60.0, read=None)
+        async with httpx.AsyncClient(timeout=client_timeout) as client:
+            async with client.stream(
+                "POST",
+                url,
+                headers={**fwd_headers, "Accept": "text/event-stream"},
+                json=body,
+            ) as r:
                 if r.status_code >= 400:
-                    # Pass through upstream error body
                     body_bytes = await r.aread()
                     yield body_bytes
                     return
 
-                async for line in r.aiter_lines():
-                    if line is None:
-                        continue
-
-                    # Preserve upstream blank lines (SSE frame delimiter)
-                    if line == "":
-                        yield b"\n"
-                        continue
-
-                    # Primary SSE content lines start with "data: "
-                    if line.startswith("data: "):
-                        payload = line[len("data: "):]
-
-                        # End-of-stream from OpenAI
-                        if payload.strip() == "[DONE]":
-                            # Inject rem.manifest BEFORE forwarding [DONE]
-                            output_text = "".join(output_accum)
-                            final_hash = sha256_hex(output_text.encode("utf-8"))
-                            _, signer_id = load_signer()
-                            manifest_obj = {
-                                "final_sha256": final_hash,
-                                "signer_id": signer_id,
-                                "request_id": request_id,
-                            }
-                            # Emit manifest as a proper SSE event (blank-line terminated)
-                            yield sse_event("rem.manifest", json.dumps(manifest_obj, separators=(",", ":")))
-                            # Forward original [DONE] with a BLANK LINE terminator per SSE spec
-                            yield (line + "\n\n").encode("utf-8")
-
-                            # Append audit entry after the stream ends
-                            entry_core = {
-                                "ts": ts,
-                                "request_id": request_id,
-                                "input_hash": input_hash,
-                                "output_hash": final_hash,
-                                "prev_hash": prev,
-                                "path": "/proxy/openai/v1/chat/completions",
-                                "streaming": True,
-                                "model": body.get("model"),
-                            }
-                            append_line(entry_core)
+                try:
+                    async for chunk in r.aiter_bytes():
+                        if not chunk:
                             continue
+                        buf.extend(chunk)
 
-                        # Normal data frame: compute hash over the raw JSON payload string
-                        per_hash = frame_sha256(payload)
+                        # Drain all complete frames
+                        while True:
+                            frame = pop_frame()
+                            if frame is None:
+                                break
 
-                        # Forward upstream frame with proper blank-line terminator
-                        yield (line + "\n\n").encode("utf-8")
+                            payload_joined = joined_payload_from_frame(frame)
 
-                        # Emit our metadata chunk event
-                        meta = {"n": frame_index, "sha256": per_hash}
-                        yield sse_event("rem.chunk", json.dumps(meta, separators=(",", ":")))
-                        frame_index += 1
+                            if payload_joined.strip() == "[DONE]":
+                                # Don't forward DONE yet; we will emit manifest first, then DONE
+                                done_seen = True
+                                # Swallow the upstream DONE frame (do not forward)
+                                continue
 
-                        # Accumulate delta.content for final output hash
-                        try:
-                            obj = json.loads(payload)
-                            for ch in obj.get("choices", []):
-                                delta = ch.get("delta") or {}
-                                if "content" in delta and delta["content"]:
-                                    output_accum.append(delta["content"])
-                        except Exception:
-                            # If the payload isn't JSON (rare), just skip accumulation
-                            pass
-                    else:
-                        # Forward any non-"data:" lines as-is, terminated with a single newline
-                        yield (line + "\n").encode("utf-8")
+                            # Forward the original upstream frame verbatim
+                            yield frame
+
+                            # Emit rem.chunk with hash over the joined payload
+                            per_hash = frame_sha256(payload_joined)
+                            meta = {"n": frame_index, "sha256": per_hash}
+                            yield sse_event("rem.chunk", json.dumps(meta, separators=(",", ":")))
+                            frame_index += 1
+
+                            # Accumulate assistant text for final hash
+                            try:
+                                if payload_joined:
+                                    obj = json.loads(payload_joined)
+                                    for ch in obj.get("choices", []):
+                                        delta = ch.get("delta") or {}
+                                        if "content" in delta and delta["content"]:
+                                            output_accum.append(delta["content"])
+                            except Exception:
+                                # Ignore non-JSON payloads
+                                pass
+
+                finally:
+                    # Flush any trailing partial frame (treat as complete by appending '\n\n')
+                    if buf:
+                        if not buf.endswith(b"\n\n"):
+                            buf.extend(b"\n\n")
+                        frame = pop_frame()
+                        if frame:
+                            payload_joined = joined_payload_from_frame(frame)
+                            if payload_joined.strip() == "[DONE]":
+                                done_seen = True
+                            else:
+                                # Forward last frame
+                                yield frame
+                                per_hash = frame_sha256(payload_joined)
+                                meta = {"n": frame_index, "sha256": per_hash}
+                                yield sse_event("rem.chunk", json.dumps(meta, separators=(",", ":")))
+                                frame_index += 1
+                                try:
+                                    if payload_joined:
+                                        obj = json.loads(payload_joined)
+                                        for ch in obj.get("choices", []):
+                                            delta = ch.get("delta") or {}
+                                            if "content" in delta and delta["content"]:
+                                                output_accum.append(delta["content"])
+                                except Exception:
+                                    pass
+
+                    # ---- Always emit manifest BEFORE final DONE ----
+                    output_text = "".join(output_accum)
+                    final_hash = sha256_hex(output_text.encode("utf-8"))
+                    _, signer_id = load_signer()
+                    manifest_obj = {
+                        "final_sha256": final_hash,
+                        "signer_id": signer_id,
+                        "request_id": request_id,
+                    }
+                    yield sse_event("rem.manifest", json.dumps(manifest_obj, separators=(",", ":")))
+
+                    # ---- Then end the stream with DONE (even if upstream didn't send it) ----
+                    yield b"data: [DONE]\n\n"
+
+                    # Append audit entry after stream completion
+                    entry_core = {
+                        "ts": ts,
+                        "request_id": request_id,
+                        "input_hash": input_hash,
+                        "output_hash": final_hash,
+                        "prev_hash": prev,
+                        "path": "/proxy/openai/v1/chat/completions",
+                        "streaming": True,
+                        "model": body.get("model"),
+                    }
+                    append_line(entry_core)
 
     return StreamingResponse(
         event_generator(),
@@ -189,8 +259,10 @@ async def proxy_chat_completions(
             "Cache-Control": "no-cache",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
+            "Content-Type": "text/event-stream; charset=utf-8",
         },
     )
+
 
 @app.get("/admin/export")
 async def export_audit_pack():
