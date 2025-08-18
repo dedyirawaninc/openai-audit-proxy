@@ -4,8 +4,11 @@ services:
     build:
       context: .
       dockerfile: proxy/Dockerfile
+    env_file:
+      - .env
     environment:
       - OPENAI_API_BASE=${OPENAI_API_BASE:-https://api.openai.com/v1}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
       - AUDIT_LOG_PATH=/app/audit/audit.log.jsonl
       - SIGNER_ID=${SIGNER_ID:-dev}
       - ED25519_SK_FILE=/app/keys/dev_ed25519_sk.pem
